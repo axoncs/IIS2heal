@@ -16,7 +16,8 @@
     because code running as the app pool can read its own keys.
 
     When it rotates:
-      1. Refuses unless the IIS2Bleed fix is in effect (OS build at or above the fixed build, no reboot pending).
+      1. Refuses unless the IIS2Bleed fix is in effect (OS build at or above the fixed build, or on Server 2025
+         a hotpatch that carries it, and no reboot pending).
          Install the fix and reboot first: a key rotated while the leak is open can be read again.
       2. Backs up each config file it changes to %windir%\Temp\IISKeyRotate\<date-time>
          (Administrators and SYSTEM only). The backups hold the old keys, for rollback.
@@ -56,7 +57,10 @@
       ResultUDF = 1..30           also write the result line to that Datto RMM UDF
 
 .NOTES
-    Version 1.2, 2026-12-10. 1.2: always starts IIS again after the rotation, even when iisreset /stop fails
+    Version 1.3, 2026-12-11. 1.3: the patch gate accepts the later Server 2025 hotpatches (KB5143439, KB5143588),
+    which 1.2 reported as BLOCKED; config paths that differ only in case count as one file, so a file is never
+    backed up twice (the second copy would hold the already-rotated keys).
+    1.2: always starts IIS again after the rotation, even when iisreset /stop fails
     partway (1.1 left IIS stopped), and checks that every IIS service that was running is running again.
     1.1: asks before rotating when run in a console; the report counts keys and
     passwords found in web.config. Pairs with Verify-/Remediate-CVE-2026-145705.ps1 1.0.
@@ -92,10 +96,12 @@ function Get-PatchGate {
     $cv    = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $build = [int](Get-RegValue $cv 'CurrentBuildNumber')
     $ubr   = [int](Get-RegValue $cv 'UBR')
+    # Server 2025 hotpatches carry the fix at builds below UBR (26100.33917-33922), so they are matched by KB;
+    # a later hotpatch can replace an earlier one in the installed-updates list
     $fix   = @{
         17763 = @{ UBR = 9623 }
         20348 = @{ UBR = 6016 }
-        26100 = @{ UBR = 34029; Hotpatch = 'KB5134633' }
+        26100 = @{ UBR = 34029; Hotpatch = @('KB5134633', 'KB5143439', 'KB5143588') }
     }
     $reboot = (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
               (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
@@ -103,7 +109,7 @@ function Get-PatchGate {
         return [pscustomobject]@{ Covered = $false; Ok = $false; Reboot = $reboot; Text = "build $build.$ubr" }
     }
     $f       = $fix[$build]
-    $patched = ($ubr -ge $f.UBR) -or ([bool]$f.Hotpatch -and (Test-KBListed $f.Hotpatch))
+    $patched = ($ubr -ge $f.UBR) -or (@($f.Hotpatch | Where-Object { $_ -and (Test-KBListed $_) }).Count -gt 0)
     [pscustomobject]@{
         Covered = $true
         Ok      = $patched -and -not $reboot
@@ -128,12 +134,13 @@ function Get-ConfigFile {
         $pp = $vd.GetAttribute('physicalPath')
         if (-not $pp) { continue }
         $wc = Join-Path ([Environment]::ExpandEnvironmentVariables($pp)) 'web.config'
-        if (-not $files.Contains($wc)) { $files.Add($wc) }
+        # -notcontains ignores case: two apps on C:\inetpub\wwwroot and c:\inetpub\wwwroot are one file
+        if ($files -notcontains $wc) { $files.Add($wc) }
     }
     $fw = "$env:windir\Microsoft.NET"
     foreach ($f in "$fw\Framework64\v4.0.30319\Config\web.config", "$fw\Framework\v4.0.30319\Config\web.config",
                    "$fw\Framework64\v2.0.50727\CONFIG\web.config", "$fw\Framework\v2.0.50727\CONFIG\web.config") {
-        if (-not $files.Contains($f)) { $files.Add($f) }
+        if ($files -notcontains $f) { $files.Add($f) }
     }
     $files | Where-Object { Test-Path -LiteralPath $_ }
 }
@@ -309,7 +316,9 @@ function Invoke-Rotation {
         catch { $p.KeysFound = 'could not read' }
     }
 
-    $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | Select-Object -ExpandProperty File -Unique)
+    # Sort-Object -Unique ignores case (Select-Object -Unique doesn't): each file is backed up and rotated once,
+    # so a second pass can't overwrite the backup of the old keys with the already-rotated file
+    $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | ForEach-Object { $_.File } | Sort-Object -Unique)
     $marker        = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotatedAt'
 
     if ($marker -and -not $force) {

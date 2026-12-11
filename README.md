@@ -55,10 +55,10 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE
 | 2016 | KB5134786 (OS cumulative update, 14393.9782) + KB5137295 (.NET 4.8) | Not affected | 14393.9784, KB5143581 |
 | 2019 | KB5137289 (.NET 4.8) or KB5137290 (.NET 4.7.2) | 17763.9623, KB5134640 | 17763.9625, KB5143582 |
 | 2022 | KB5137284 (.NET 4.8.1) or KB5137287 (.NET 4.8) | 20348.6016, KB5133464 | 20348.6019, KB5143584 |
-| 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633) | 26100.34034, KB5143580 (hotpatch: KB5143588) |
+| 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633, KB5143439 or KB5143588) | 26100.34034, KB5143580 (hotpatch: KB5143588) |
 | 23H2 | Not covered (no December update) | Not affected | No update (out of support) |
 
-A later cumulative update also passes, because it carries the fix. Because Windows cumulative updates include every earlier fix, a server that passes the CVE-2026-105519 check also has the earlier IIS and HTTP.sys fixes, such as CVE-2026-119961 (IIS, November 2026) and CVE-2026-47291 (HTTP.sys, June 2026).
+A later cumulative update also passes, because it carries the fix. The IIS2Bleed check and fix also accept the December 10 out-of-band update by KB, so a server with that update waiting for a reboot reports "reboot pending" instead of getting the older December 8 update installed on top. On hotpatched Server 2025, hotpatch builds (26100.33917 to 33922) are numbered below the regular December update and a later hotpatch can replace an earlier one in the installed-updates list, so those hosts are judged by which hotpatch is listed, not by build number. Because Windows cumulative updates include every earlier fix, a server that passes the CVE-2026-105519 check also has the earlier IIS and HTTP.sys fixes, such as CVE-2026-119961 (IIS, November 2026) and CVE-2026-47291 (HTTP.sys, June 2026).
 
 ## Results
 
@@ -142,3 +142,7 @@ These scripts run as administrator or SYSTEM, and the wrapper downloads the othe
 ## License
 
 [MIT](LICENSE). Provided as is, without warranty. Test before running on production servers. Not affiliated with or endorsed by Microsoft.
+
+---
+
+*Design by Humans, Optimized by AI*
