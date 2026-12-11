@@ -70,7 +70,9 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.7, 2026-12-11. 1.7: optional compromise check (Find-IISCompromise.ps1) before the key step: Hunt
+    Version 1.8, 2026-12-11. 1.8: when the compromise check's only HIGH findings are scanner tests (code ran but only
+    tested the server), the COMPROMISE_SUSPECTED line says to check EDR before isolating, as the check itself does.
+    1.7: optional compromise check (Find-IISCompromise.ps1) before the key step: Hunt
     variable, asked at the start in a console; COMPROMISE_SUSPECTED (exit 8) on a HIGH finding; "hunt" field in the
     result line. Reads the last RESULT line a step prints. On Server 2012 / 2012 R2 the OUT_OF_SCOPE line says that
     no fix exists and what to do instead.
@@ -327,9 +329,16 @@ try {
             if ($report) { Write-Host "    Full report: $report" }
 
             if ($h.Status -eq 'HIGH') {
-                $state.Hunt = "HIGH ($highN)"; $state.Keys = 'not checked'
+                $state.Keys = 'not checked'
                 $final  = 'COMPROMISE_SUSPECTED'
-                $detail = "all fixes in effect, but the compromise check found $highN published indicator(s): isolate this server and investigate; rotate keys and credentials only after it's cleaned up or rebuilt. Report: $report"
+                if ($h.Line -match 'only tested the server') {
+                    # Find-IISCompromise 2.3+: every HIGH was a scanner's test. Code ran, so a person still decides
+                    $state.Hunt = "HIGH ($highN, scanner test only)"
+                    $detail = "all fixes in effect; the compromise check found $highN exploit request(s) that got through, but their code only tested the server. Check EDR process history for that time before deciding to isolate; keys not rotated. Report: $report"
+                } else {
+                    $state.Hunt = "HIGH ($highN)"
+                    $detail = "all fixes in effect, but the compromise check found $highN published indicator(s): isolate this server and investigate; rotate keys and credentials only after it's cleaned up or rebuilt. Report: $report"
+                }
                 break
             } elseif ($h.Status -eq 'REVIEW') {
                 $state.Hunt = "REVIEW ($revN)"

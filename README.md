@@ -78,7 +78,7 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
 | `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
 | `ALREADY_RUNNING` | 7 | Another run is still going on the same server, so this one did nothing. Check that run's result. |
-| `COMPROMISE_SUSPECTED` | 8 | All fixes are in effect, but the compromise check found a published indicator. The keys aren't rotated. Isolate the server and investigate (see [What this doesn't do](#what-this-doesnt-do)). |
+| `COMPROMISE_SUSPECTED` | 8 | All fixes are in effect, but the compromise check found a published indicator. The keys aren't rotated. Isolate the server and investigate (see [What this doesn't do](#what-this-doesnt-do)). If the only finding is a scanner's test request that got through, the line says so: check EDR process history for that time before deciding to isolate. |
 
 Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
 
