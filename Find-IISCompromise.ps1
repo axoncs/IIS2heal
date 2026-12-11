@@ -52,7 +52,10 @@
 
 .NOTES
     Author: Axon Consulting Services
-    Version 2.1, 2026-12-11. 2.1: fewer false positives (from a first run on a Server 2016 RD Web server): files
+    Version 2.2, 2026-12-11. 2.2: prints its version in the output and report. A changed web-root file under
+    Windows counts as written by Windows Update when it is owned by TrustedInstaller, is a Microsoft-signed DLL,
+    or was written in the same second as one of those (RD Web Access files are not always owned by TrustedInstaller).
+    2.1: fewer false positives (from a first run on a Server 2016 RD Web server): files
     Windows Update wrote (owned by TrustedInstaller) and Microsoft-signed IIS modules aren't flagged for having
     changed; each file is listed once; VB compile errors are matched case-sensitively (hex event IDs matched
     before); a Run value is flagged for what it runs, not for living in ProgramData; exploit requests aren't
@@ -87,6 +90,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
+$ScriptVersion         = '2.2'
 
 $SinceText = if ($env:SinceDate) { $env:SinceDate } else { '2026-12-08' }
 $Since     = [datetime]::ParseExact($SinceText, 'yyyy-MM-dd', $null)
@@ -220,7 +224,7 @@ function Test-UnderPrefix([string]$Path, $Prefixes) {
 }
 #endregion
 
-Write-Output "IIS compromise hunt (NemesIIS, IIS2Bleed, CVE-2026-105519) on $env:COMPUTERNAME  |  window: $($Since.ToString('yyyy-MM-dd')) to now  |  run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+Write-Output "IIS compromise hunt $ScriptVersion (NemesIIS, IIS2Bleed, CVE-2026-105519) on $env:COMPUTERNAME  |  window: $($Since.ToString('yyyy-MM-dd')) to now  |  run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Add-Finding INFO 'Run as' "$([Security.Principal.WindowsIdentity]::GetCurrent().Name); elevated = $IsAdmin"
@@ -879,8 +883,9 @@ Write-Section '10. Web roots'
 $shellNameRegex = '^(w[0-9a-f]{8}\.aspx|_vti_[0-9a-f]{6}\.aspx|nx\.aspx|nx\.php|zz_probe\.txt|default_jsbg\.ashx)$'
 $shellCodeRegex = 'WScript\.Shell|Diagnostics\.Process|ProcessStartInfo|cmd\.exe|Request\.Headers\(|eval\(Request|Assembly\.Load|FromBase64String|ZT8kA2N8lF0rydJsXURN|<%@ *Page[^>]*Language *= *"?(Jscript|VB)'
 # Web roots can sit inside each other (RDWeb\ and RDWeb\Pages\), so each file is checked once
-$seenWeb  = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
-$serviced = 0
+$seenWeb    = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+$serviced   = 0
+$candidates = New-Object System.Collections.Generic.List[object]   # changed files with nothing bad in them
 foreach ($root in $webRoots) {
     foreach ($f in (Get-ChildItem $root -Recurse -File -Force -Include *.aspx,*.ashx,*.asmx,*.asp,*.php,*.config,*.txt,*.dll)) {
         if (-not $seenWeb.Add($f.FullName)) { continue }
@@ -898,16 +903,28 @@ foreach ($root in $webRoots) {
                 if ($c -match '\.q7x') { $sev = 'HIGH' }
             }
             if ($f.Extension -eq '.txt' -and $f.Length -lt 2MB -and ((Get-Content $f.FullName -Raw) -match $markerRegex)) { $sev = 'HIGH' }
-            if (-not $sev) {
-                # Windows Update rewrites OS-owned pages such as RD Web Access; those aren't worth a line each
-                if (Test-WindowsServiced $f.FullName) { $serviced++; continue }
-                $sev = 'REVIEW'
-            }
-            Add-Finding $sev 'New/changed file in web root' "$($f.FullName) (created $($f.CreationTime), modified $($f.LastWriteTime))"
+            if ($sev) { Add-Finding $sev 'New/changed file in web root' "$($f.FullName) (created $($f.CreationTime), modified $($f.LastWriteTime))" }
+            else      { $candidates.Add($f) }
         }
     }
 }
-if ($serviced) { Add-Finding INFO 'Web root files updated by Windows' "$serviced file(s) changed since the cutoff are owned by TrustedInstaller, so Windows Update wrote them (RD Web Access pages and DLLs, for example). Their content was still checked for web-shell code." }
+# Windows Update rewrites the OS's own web pages (RD Web Access, RPC proxy) with each cumulative update. A changed
+# file counts as Windows' own when it is owned by TrustedInstaller or is a Microsoft-signed DLL under Windows, or
+# when it sits under Windows and was written in the same second as such a file (an update writes a batch at once)
+$servicedTimes = New-Object System.Collections.Generic.HashSet[string]
+$unexplained   = New-Object System.Collections.Generic.List[object]
+foreach ($f in $candidates) {
+    $underWindows = $f.FullName -like "$SysRoot\*"
+    if ((Test-WindowsServiced $f.FullName) -or ($underWindows -and $f.Extension -match '^\.(dll|exe)$' -and (Test-MicrosoftSigned $f.FullName))) {
+        $serviced++
+        [void]$servicedTimes.Add($f.LastWriteTime.ToString('yyyyMMddHHmmss'))
+    } else { $unexplained.Add($f) }
+}
+foreach ($f in $unexplained) {
+    if ($f.FullName -like "$SysRoot\*" -and $servicedTimes.Contains($f.LastWriteTime.ToString('yyyyMMddHHmmss'))) { $serviced++; continue }
+    Add-Finding REVIEW 'New/changed file in web root' "$($f.FullName) (created $($f.CreationTime), modified $($f.LastWriteTime))"
+}
+if ($serviced) { Add-Finding INFO 'Web root files updated by Windows' "$serviced file(s) under Windows changed since the cutoff as part of a Windows update (owned by TrustedInstaller, Microsoft-signed, or written in the same second as those), for example RD Web Access pages. Their content was still checked for web-shell code." }
 #endregion
 
 #region 11. Hash sweep -------------------------------------------------------------
@@ -1072,7 +1089,7 @@ if ($high.Count) {
 $resultLine = "RESULT: $final | Host: $env:COMPUTERNAME | high: $($high.Count) | review: $($review.Count) | $verdict"
 
 $out = New-Object System.Collections.Generic.List[string]
-$out.Add("IIS compromise hunt (NemesIIS, IIS2Bleed, CVE-2026-105519) - $env:COMPUTERNAME - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')")
+$out.Add("IIS compromise hunt $ScriptVersion (NemesIIS, IIS2Bleed, CVE-2026-105519) - $env:COMPUTERNAME - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')")
 $out.Add("Window: since $($Since.ToString('yyyy-MM-dd'))")
 $out.Add("Patch: NemesIIS $($state.NemesIIS) | IIS2Bleed $($state.IIS2Bleed) | CVE-2026-105519 $($state.Bypass)")
 $out.Add("Verdict: $final - $verdict")
