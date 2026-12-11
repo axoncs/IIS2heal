@@ -52,14 +52,27 @@
 
 .NOTES
     Author: Axon Consulting Services
-    Version 2.0, 2026-12-11. 2.0: renamed from Check-NemesIIS.ps1; adds IIS2Bleed and CVE-2026-105519, more
+    Version 2.1, 2026-12-11. 2.1: fewer false positives (from a first run on a Server 2016 RD Web server): files
+    Windows Update wrote (owned by TrustedInstaller) and Microsoft-signed IIS modules aren't flagged for having
+    changed; each file is listed once; VB compile errors are matched case-sensitively (hex event IDs matched
+    before); a Run value is flagged for what it runs, not for living in ProgramData; exploit requests aren't
+    counted again as long or odd paths; a HIGH exploit finding says what the payload did; remote-access services
+    show their relay and company; KnownRemoteAccess skips your own; PendingFileRename alone and HTTP.sys rejects
+    are INFO.
+    2.0: renamed from Check-NemesIIS.ps1; adds IIS2Bleed and CVE-2026-105519, more
     published indicators, per-CVE patch state, Defender detections, ViewState failures and crash checks; reads IIS
     logs by their #Fields line, so custom field orders and IPv6 clients work; lists the earliest exploit request.
     Runs on Windows PowerShell 5.1 as Administrator / SYSTEM. Read-only.
+    Run it:  irm a.xon.ac/iishunt | iex   (short link; works from inside the US only)
+             irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
+    Secure-IISServer.ps1 1.7 and later can run it for you once all fixes are in effect (Hunt = true).
     Optional environment variables (Datto RMM component variables work the same way):
       SinceDate   - start of the hunt window, yyyy-MM-dd (default 2026-12-08)
       ReportDir   - where the text/CSV report is written (default C:\ProgramData\Axon\IISHunt)
       ResultUDF   - Datto RMM UDF number (1-30) to receive a one-line summary (optional; UdfSlot also works)
+      KnownRemoteAccess - comma-separated names of your own remote-access tools as they appear in the service
+                    command line, for example your ScreenConnect instance (instance-abc123). Matching services
+                    installed since the cutoff are INFO instead of REVIEW.
 #>
 
 #region --- Setup ----------------------------------------------------------------
@@ -92,6 +105,35 @@ function Add-Finding {
 }
 function Write-Section([string]$Name) { Write-Output ''; Write-Output "=== $Name ===" }
 function Get-Short([string]$s, [int]$n = 300) { if (-not $s) { return '' }; $s.Substring(0, [Math]::Min($n, $s.Length)) }
+function Test-MicrosoftSigned([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    return ($sig.Status -eq 'Valid' -and [string]$sig.SignerCertificate.Subject -match 'O=Microsoft Corporation')
+}
+function Get-CommandPath([string]$Cmd) {
+    # The program a Run value or service command line starts
+    $c = [Environment]::ExpandEnvironmentVariables($Cmd)
+    if ($c -match '^\s*"([^"]+)"') { return $Matches[1] }
+    if ($c -match '^\s*(.+?\.(exe|com|cmd|bat|ps1|vbs|js|dll))(\s|$)') { return $Matches[1] }
+    return ''
+}
+$TrustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+function Test-WindowsServiced([string]$Path) {
+    # Windows Update writes OS files as TrustedInstaller; a file an attacker drops belongs to the app pool or SYSTEM
+    try { return ((Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $TrustedInstallerSid) } catch { return $false }
+}
+function Get-PayloadKind([string]$Line) {
+    # What a NemesIIS request's VB code does, read from the logged request
+    if ($Line -match 'WScript\.Shell|CreateObject|Process\.Start|ProcessStartInfo|\.Exec\(|cmd\.exe|powershell') { return 'runs commands' }
+    if ($Line -match 'machineKey|MachineKeySection|validationKey|decryptionKey|AutoGenKey') { return 'reads machine keys' }
+    if ($Line -match 'FileStream|WriteAll(Text|Bytes)|StreamWriter|SaveAs\(|CreateTextFile|IO\.File\.|File\.(Write|Create|Copy|Move|AppendAll)') { return 'writes a file' }
+    # Response.WriteFile of the temp files o / e: reading back output of commands run earlier
+    if ($Line -match 'WriteFile\(') { return 'reads back command output' }
+    # Scanners prove the bug by setting a header or echoing a marker (and sometimes the host name) into the response
+    if ($Line -match 'X-Marker|X-VulTriggered|X-NemesIIS|NEMESIIS-R|AppendHeader|\.Write\(|Headers\(') { return 'test only' }
+    return 'unknown'
+}
+$KnownRemote = @(([string]$env:KnownRemoteAccess -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 $SysRoot = $env:SystemRoot
 $SysDrv  = $env:SystemDrive
@@ -250,7 +292,11 @@ $pending = @()
 if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending += 'CBS' }
 if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending += 'WindowsUpdate' }
 if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations) { $pending += 'PendingFileRename' }
-if ($pending) { Add-Finding REVIEW 'Pending reboot' "Reboot pending ($($pending -join ', ')). Patches may not be active yet." }
+if ($pending -contains 'CBS' -or $pending -contains 'WindowsUpdate') {
+    Add-Finding REVIEW 'Pending reboot' "Reboot pending ($($pending -join ', ')). Patches may not be active yet."
+} elseif ($pending) {
+    Add-Finding INFO 'Pending reboot' 'Only PendingFileRenameOperations is set. Installers leave this behind often; it does not hold back Windows updates.'
+}
 #endregion
 
 #region 2. ASP.NET presence ------------------------------------------------------
@@ -449,13 +495,14 @@ foreach ($lf in $logFiles) {
             $req    = if ($query -and $query -ne '-') { $stem + '?' + $query } else { $stem }
 
             # NemesIIS
-            if ($rxExploit.IsMatch($req)) {
-                $exploitHits.Add([pscustomobject]@{ File = $lf.Name; When = "$($p[$iDate]) $($p[$iTime])"; Status = $status; Taken = [string]$p[$iTaken]; ClientIP = $ip; Line = $line })
+            $isExploit = $rxExploit.IsMatch($req)
+            if ($isExploit) {
+                $exploitHits.Add([pscustomobject]@{ File = $lf.Name; When = "$($p[$iDate]) $($p[$iTime])"; Status = $status; Taken = [string]$p[$iTaken]; ClientIP = $ip; Payload = (Get-PayloadKind $req); Line = $line })
             } elseif ($iUA -ne 9999 -and $rxNemUA.IsMatch([string]$p[$iUA])) { $uaOnlyHits++ }
             if ($rxFollow.IsMatch($stem)) {
                 $followHits.Add([pscustomobject]@{ File = $lf.Name; Status = $status; Line = $line })
             }
-            if ($stem.Length -gt 259) { $longPaths.Add([pscustomobject]@{ File = $lf.Name; Status = $status; ClientIP = $ip; Line = $line }) }
+            if ($stem.Length -gt 259 -and -not $isExploit) { $longPaths.Add([pscustomobject]@{ File = $lf.Name; Status = $status; ClientIP = $ip; Line = $line }) }
 
             # IIS2Bleed
             if ($status -eq '404' -and $rxShort.IsMatch($stem)) {
@@ -480,7 +527,7 @@ foreach ($lf in $logFiles) {
             }
 
             # CVE-2026-105519 (status and file type are checked first: most lines are static files)
-            $odd = $rxOdd.IsMatch($stem)
+            $odd = (-not $isExploit) -and $rxOdd.IsMatch($stem)
             $authStatus = $status -eq '200' -or $status -eq '302' -or $status -eq '401' -or $status -eq '403'
             if (($odd -and $status -eq '200') -or ($hasProt -and $authStatus)) {
                 $norm = ConvertTo-NormalPath $stem
@@ -524,10 +571,20 @@ if ($exploitHits.Count -gt 0) {
     $sorted   = @($exploitHits | Sort-Object When)
     $byStatus = ($exploitHits | Group-Object Status | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
     $ips      = ($exploitHits | Select-Object -ExpandProperty ClientIP -Unique) -join ', '
-    Add-Finding REVIEW 'NemesIIS: exploit attempts in IIS logs' "$($exploitHits.Count) request(s); status: $byStatus; earliest: $($sorted[0].When) (UTC); sources: $(Get-Short $ips 600)"
+    $byKind   = ($exploitHits | Group-Object Payload | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+    # Every request that got through is HIGH below, so the summary itself is context
+    Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' "$($exploitHits.Count) request(s); status: $byStatus (400 = rejected, as on a patched server; 404 = the page it aimed at wasn't there, so nothing ran); payloads: $byKind; earliest: $($sorted[0].When) (UTC); sources: $(Get-Short $ips 600)"
     # A 200 taking a few seconds suggests the code ran; a 500 doesn't rule out an earlier success (Field Effect)
     foreach ($h in ($sorted | Where-Object { $_.Status -notin @('404','400','403','') })) {
-        Add-Finding HIGH 'NemesIIS: exploit request NOT rejected' "[$($h.File)] $($h.When) status $($h.Status), $($h.Taken) ms, from $($h.ClientIP): $(Get-Short $h.Line)"
+        $what = switch ($h.Payload) {
+            'test only'          { 'Its code only sets a header or echoes a marker: a scanner testing whether the server can be exploited. Code did run, so check what else that client sent and EDR process history for that time.' }
+            'reads back command output' { 'It reads back the output of commands run earlier: look for earlier requests that ran commands, and EDR process history.' }
+            'runs commands'      { 'Its code runs commands: check EDR process history for w3wp.exe children at that time.' }
+            'reads machine keys' { 'Its code reads the machine keys: rotate them.' }
+            'writes a file'      { 'Its code writes a file: look for new files in the web roots and temp folders.' }
+            default              { 'Read the request to see what its code does.' }
+        }
+        Add-Finding HIGH 'NemesIIS: exploit request NOT rejected' "[$($h.File)] $($h.When) UTC, status $($h.Status), $($h.Taken) ms, from $($h.ClientIP). $what Request: $(Get-Short $h.Line)"
     }
 } else {
     Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' 'None found.'
@@ -538,7 +595,7 @@ foreach ($h in $followHits) {
 }
 if ($longPaths.Count) {
     $byStatus = ($longPaths | Group-Object Status | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
-    Add-Finding REVIEW 'Paths over 259 characters' "$($longPaths.Count) request(s) (NemesIIS pads paths to this length); status: $byStatus; example: $(Get-Short $longPaths[0].Line 250)"
+    Add-Finding REVIEW 'Paths over 259 characters' "$($longPaths.Count) request(s) not already counted as exploit requests (NemesIIS pads paths to this length); status: $byStatus; example: $(Get-Short $longPaths[0].Line 250)"
 }
 
 # --- IIS2Bleed ---
@@ -618,7 +675,7 @@ if (Test-Path $httpErrDir) {
     $he = Get-ChildItem $httpErrDir -File -Filter *.log | Where-Object { $_.LastWriteTime -ge $Since }
     $heHits = @(foreach ($f in $he) { Select-String -Path $f.FullName -Pattern $ExploitRegex })
     if ($heHits.Count) {
-        Add-Finding REVIEW 'HTTP.sys rejected exploit requests' "$($heHits.Count) line(s) in HTTPERR (rejected before IIS; extra sources not in the IIS log). Example: $(Get-Short $heHits[0].Line 250)"
+        Add-Finding INFO 'HTTP.sys rejected exploit requests' "$($heHits.Count) line(s) in HTTPERR (rejected before IIS; extra sources not in the IIS log). Example: $(Get-Short $heHits[0].Line 250)"
     } else { Add-Finding INFO 'HTTPERR' "No exploit patterns in $(@($he).Count) HTTPERR file(s)." }
 }
 #endregion
@@ -713,7 +770,9 @@ $newCompiled = @(foreach ($t in $tmpAsp) {
 })
 if ($newCompiled.Count) {
     $vbFiles = @($newCompiled | Where-Object { $_.Extension -eq '.vb' })
-    Add-Finding REVIEW 'New ASP.NET compile output' "$($newCompiled.Count) file(s) created since cutoff ($($vbFiles.Count) .vb). Normal after an app deploy or app-pool recycle; unexpected on a server with no ASP.NET app."
+    # NemesIIS payloads are VB; C#-only compile output is what a patch reboot or app-pool recycle leaves
+    $sev = if ($vbFiles.Count) { 'REVIEW' } else { 'INFO' }
+    Add-Finding $sev 'New ASP.NET compile output' "$($newCompiled.Count) file(s) created since cutoff ($($vbFiles.Count) .vb). Normal after a deploy, patch reboot or app-pool recycle; .vb files are worth a look if the server runs no VB pages."
     foreach ($v in $vbFiles) {
         $txt = Get-Content $v.FullName -Raw
         if ($txt -match 'aspnet_webadmin|Shared Sub New|WScript\.Shell|Diagnostics\.Process|NEMESIIS|Request\.Headers\(') {
@@ -724,7 +783,8 @@ if ($newCompiled.Count) {
 
 $aspEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1309; StartTime = $Since })
 if ($aspEv.Count) {
-    $aspHits = @($aspEv | Where-Object { $_.Message -match 'aspnet_webadmin|WinSxS|\(X\(A\)\)|Shared Sub New|NEMESIIS|BC\d{5}' })
+    # VB compiler errors are upper-case BC3xxxx/BC4xxxx; matching case-insensitively caught hex event IDs
+    $aspHits = @($aspEv | Where-Object { $_.Message -match 'aspnet_webadmin|WinSxS|\(X\(A\)\)|Shared Sub New|NEMESIIS|X-Marker' -or $_.Message -cmatch '\bBC[34]\d{4}\b' })
     Add-Finding INFO 'ASP.NET 1309 events' "$($aspEv.Count) since cutoff; $($aspHits.Count) mention the exploit path or a VB compile error (BCxxxxx)."
     foreach ($e in ($aspHits | Select-Object -First 25)) {
         $msg = ($e.Message -replace '\s+', ' ')
@@ -811,20 +871,25 @@ $ransomDirs = @("$SysDrv\Users\Public") + @(Get-ChildItem "$SysDrv\Users" -Direc
 foreach ($d in ($ransomDirs | Where-Object { Test-Path $_ })) {
     $ransomHits += @(Get-ChildItem $d -Recurse -Depth 1 -File -Force | Where-Object $isRansom | Select-Object -First 5)
 }
-foreach ($f in $ransomHits) { Add-Finding HIGH 'Ransomware note or encrypted file (Mallox)' $f.FullName }
+foreach ($f in ($ransomHits | Sort-Object FullName -Unique)) { Add-Finding HIGH 'Ransomware note or encrypted file (Mallox)' $f.FullName }
 #endregion
 
 #region 10. Web roots -----------------------------------------------------------
 Write-Section '10. Web roots'
 $shellNameRegex = '^(w[0-9a-f]{8}\.aspx|_vti_[0-9a-f]{6}\.aspx|nx\.aspx|nx\.php|zz_probe\.txt|default_jsbg\.ashx)$'
 $shellCodeRegex = 'WScript\.Shell|Diagnostics\.Process|ProcessStartInfo|cmd\.exe|Request\.Headers\(|eval\(Request|Assembly\.Load|FromBase64String|ZT8kA2N8lF0rydJsXURN|<%@ *Page[^>]*Language *= *"?(Jscript|VB)'
+# Web roots can sit inside each other (RDWeb\ and RDWeb\Pages\), so each file is checked once
+$seenWeb  = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+$serviced = 0
 foreach ($root in $webRoots) {
     foreach ($f in (Get-ChildItem $root -Recurse -File -Force -Include *.aspx,*.ashx,*.asmx,*.asp,*.php,*.config,*.txt,*.dll)) {
-        if ($f.Name -match $shellNameRegex) {
+        if (-not $seenWeb.Add($f.FullName)) { continue }
+        if ($f.Name -match $shellNameRegex -or ($f.Name -match '^_vti_.*\.as[hp]x$' -and $f.DirectoryName -match '\\(aspnet_client|system_web|Config|App_Start)(\\|$)')) {
             Add-Finding HIGH 'Web shell name' "$($f.FullName) (created $($f.CreationTime))"; continue
         }
         if ($f.CreationTime -ge $Since -or $f.LastWriteTime -ge $Since) {
-            $sev = 'REVIEW'
+            # Content checks run whoever owns the file
+            $sev = $null
             if ($f.Extension -match '^\.(aspx|ashx|asmx|asp|php)$' -and $f.Length -lt 2MB) {
                 if ((Get-Content $f.FullName -Raw) -match $shellCodeRegex) { $sev = 'HIGH' }
             }
@@ -833,15 +898,16 @@ foreach ($root in $webRoots) {
                 if ($c -match '\.q7x') { $sev = 'HIGH' }
             }
             if ($f.Extension -eq '.txt' -and $f.Length -lt 2MB -and ((Get-Content $f.FullName -Raw) -match $markerRegex)) { $sev = 'HIGH' }
+            if (-not $sev) {
+                # Windows Update rewrites OS-owned pages such as RD Web Access; those aren't worth a line each
+                if (Test-WindowsServiced $f.FullName) { $serviced++; continue }
+                $sev = 'REVIEW'
+            }
             Add-Finding $sev 'New/changed file in web root' "$($f.FullName) (created $($f.CreationTime), modified $($f.LastWriteTime))"
         }
     }
-    foreach ($sub in @('aspnet_client','system_web','Config','App_Start')) {
-        foreach ($f in (Get-ChildItem (Join-Path $root $sub) -Recurse -File -Force -Include *.aspx,*.ashx)) {
-            if ($f.Name -match '^_vti_') { Add-Finding HIGH 'Web shell in system folder' $f.FullName }
-        }
-    }
 }
+if ($serviced) { Add-Finding INFO 'Web root files updated by Windows' "$serviced file(s) changed since the cutoff are owned by TrustedInstaller, so Windows Update wrote them (RD Web Access pages and DLLs, for example). Their content was still checked for web-shell code." }
 #endregion
 
 #region 11. Hash sweep -------------------------------------------------------------
@@ -851,11 +917,13 @@ $hashDirs = @($tempDirs) + @("$env:ProgramData", "$SysDrv\Users\Public") + @($we
 # these payloads have been reported (those land in Temp, the ProgramData root, Users\Public or web roots).
 $hashSkip = '\\ProgramData\\(Microsoft|Package Cache|Blackpoint|Huntress|CentraStage|Datto|Datto RMM|Axcient|regid\.|Packages|USOShared|USOPrivate|SoftwareDistribution|ScreenConnect)'
 $hashed = 0
+$seenHash = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
 foreach ($d in $hashDirs) {
     $depth = if ($d -eq $env:ProgramData) { 2 } else { 3 }
     Write-Output "  hashing in $d ..."
     foreach ($f in (Get-ChildItem $d -Recurse -File -Force -Depth $depth -Include *.exe,*.dll,*.ps1,*.cmd,*.bat,*.aspx,*.ashx,*.php,*.json,*.tmp,*.gz,*.cs |
                     Where-Object { $_.LastWriteTime -ge $Since -and $_.Length -lt 20MB -and $_.FullName -notmatch $hashSkip })) {
+        if (-not $seenHash.Add($f.FullName)) { continue }
         $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
         $hashed++
         if ($h -and $KnownHashes.ContainsKey($h.ToLower())) {
@@ -891,10 +959,17 @@ foreach ($k in $runKeys) {
     if (-not $props) { continue }
     foreach ($pn in ($props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) {
         $val = [string]$pn.Value
+        $exe = Get-CommandPath $val
         if ($pn.Name -eq 'WinComponent') { Add-Finding HIGH 'Known NemesIIS Run value' "$k\WinComponent = $val" }
         elseif ($val -match $IocCmdRegex) { Add-Finding HIGH 'Run value names published infrastructure' "$k\$($pn.Name) = $val" }
-        elseif ($val -match '\\(Temp|ProgramData|Users\\Public)\\|-enc|EncodedCommand|iex|DownloadString|mshta|pythonw') {
-            Add-Finding REVIEW 'Suspicious Run value' "$k\$($pn.Name) = $val"
+        elseif ($val -match '\s-enc|EncodedCommand|\biex\b|Invoke-Expression|DownloadString|DownloadFile|FromBase64String|mshta|pythonw') {
+            Add-Finding REVIEW 'Suspicious Run value' "$k\$($pn.Name) = $val (hides or downloads what it runs)"
+        }
+        elseif ($val -match '\\(Temp|ProgramData|Users\\Public)\\' -and
+                ((-not $exe) -or ((Test-Path -LiteralPath $exe) -and -not (Test-MicrosoftSigned $exe)))) {
+            # Microsoft's own uninstallers and updaters live in ProgramData too (signed), and a value whose program
+            # is gone runs nothing
+            Add-Finding REVIEW 'Suspicious Run value' "$k\$($pn.Name) = $val (runs an unsigned program from a drop folder)"
         }
     }
 }
@@ -902,20 +977,31 @@ foreach ($k in $runKeys) {
 if ($ah) {
     foreach ($gm in $ah.SelectNodes('//globalModules/add')) {
         $img = [Environment]::ExpandEnvironmentVariables($gm.image)
-        $file = Get-Item $img
-        $sig  = if ($file) { (Get-AuthenticodeSignature $img).SignerCertificate.Subject } else { $null }
-        $odd  = ($img -notmatch '\\(System32|SysWOW64)\\inetsrv\\|\\Microsoft\.NET\\Framework') -or
-                ($file -and $file.LastWriteTime -ge $Since) -or ($sig -notmatch 'Microsoft')
-        if ($odd) {
-            Add-Finding REVIEW 'IIS native module' "$($gm.name) -> $img (modified $($file.LastWriteTime); signer: $sig)"
-        }
+        $file = Get-Item -LiteralPath $img
+        if (-not $file) { Add-Finding REVIEW 'IIS native module' "$($gm.name) -> $img (file not found)"; continue }
+        # Patching rewrites Microsoft's own modules, so only an unsigned module, or one outside Windows, is flagged
+        if ((Test-MicrosoftSigned $img) -and $img -like "$SysRoot\*") { continue }
+        $sig = [string](Get-AuthenticodeSignature -LiteralPath $img).SignerCertificate.Subject
+        $sev = if ($img -match '\\(Temp|ProgramData|Users\\Public|inetpub)\\') { 'HIGH' } else { 'REVIEW' }
+        Add-Finding $sev 'IIS native module' "$($gm.name) -> $img (modified $($file.LastWriteTime); signer: $(if ($sig) { $sig } else { 'none' })). Not a Microsoft module in Windows: confirm it's from software you installed." 
     }
 }
 # New services (System 7045)
 foreach ($e in (Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7045; StartTime = $Since })) {
     $x = [xml]$e.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
-    $sev = if ($d['ImagePath'] -match '\\(Temp|ProgramData|Users\\Public)\\|cmd(\.exe)? /c|powershell' -or $d['ImagePath'] -match $IocCmdRegex) { 'HIGH' } else { 'REVIEW' }
-    Add-Finding $sev 'Service installed since cutoff' "$($e.TimeCreated) $($d['ServiceName']) -> $($d['ImagePath']) (account $($d['AccountName']))"
+    $img = [string]$d['ImagePath']
+    $remote = $img -match 'ScreenConnect|ConnectWise|AnyDesk|TeamViewer|Splashtop|Atera|NinjaRMM|MeshAgent|RustDesk|SimpleHelp|Kaseya|N-able|LogMeIn|GoTo'
+    if ($img -match '[?&]h=([^&"]+)') {
+        # ScreenConnect-style client: show the relay and company, not the whole key
+        $relay   = $Matches[1]
+        $company = if ($img -match '[?&]c=([^&"]*)') { [uri]::UnescapeDataString($Matches[1]) } else { '' }
+        $shown   = "$(Get-CommandPath $img) (relay $relay$(if ($company) { ", company '$company'" }))"
+    } else { $shown = Get-Short $img 300 }
+    $known = @($KnownRemote | Where-Object { $img -like "*$_*" }).Count -gt 0
+    $sev = if ($img -match '\\(Temp|ProgramData|Users\\Public)\\|cmd(\.exe)? /c|powershell' -or $img -match $IocCmdRegex) { 'HIGH' }
+           elseif ($known) { 'INFO' } else { 'REVIEW' }
+    $note = if ($remote -and -not $known) { ' Remote-access tool: confirm it is yours (attackers install these too); add its relay or instance name to KnownRemoteAccess to skip it next time.' } else { '' }
+    Add-Finding $sev 'Service installed since cutoff' "$($e.TimeCreated) $($d['ServiceName']) -> $shown (account $($d['AccountName'])).$note"
 }
 # New local accounts / group adds
 foreach ($e in (Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4720, 4732; StartTime = $Since })) {
