@@ -52,7 +52,10 @@
 
 .NOTES
     Author: Axon Consulting Services
-    Version 2.3, 2026-12-11. 2.3: test-only verdict wording (below); Server 2012 / 2012 R2 report that no fix exists
+    Version 2.4, 2026-12-11. 2.4: an exploit request that got an error or a redirect (not 400, 403 or 404) is HIGH
+    only when its code could do harm and the reply took 50 ms or more, long enough to compile it; a 2xx is HIGH as
+    before. The rest are one REVIEW finding (an app server had 52 HIGH findings for requests that all hit its error page).
+    2.3: test-only verdict wording (below); Server 2012 / 2012 R2 report that no fix exists
     and which checks can't run there; process events without a parent process are counted, not silently skipped.
     2.2: prints its version in the output and report. A changed web-root file under
     Windows counts as written by Windows Update when it is owned by TrustedInstaller, is a Microsoft-signed DLL,
@@ -94,7 +97,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion         = '2.3'
+$ScriptVersion         = '2.4'
 
 $SinceText = if ($env:SinceDate) { $env:SinceDate } else { '2026-12-08' }
 $Since     = [datetime]::ParseExact($SinceText, 'yyyy-MM-dd', $null)
@@ -588,10 +591,18 @@ if ($exploitHits.Count -gt 0) {
     $byStatus = ($exploitHits | Group-Object Status | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
     $ips      = ($exploitHits | Select-Object -ExpandProperty ClientIP -Unique) -join ', '
     $byKind   = ($exploitHits | Group-Object Payload | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
-    # Every request that got through is HIGH below, so the summary itself is context
-    Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' "$($exploitHits.Count) request(s); status: $byStatus (400 = rejected, as on a patched server; 404 = the page it aimed at wasn't there, so nothing ran); payloads: $byKind; earliest: $($sorted[0].When) (UTC); sources: $(Get-Short $ips 600)"
-    # A 200 taking a few seconds suggests the code ran; a 500 doesn't rule out an earlier success (Field Effect)
+    # Requests that weren't rejected are listed below, so the summary itself is context
+    Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' "$($exploitHits.Count) request(s); status: $byStatus (400 = rejected, as on a patched server; 404 = the page it aimed at wasn't there, so nothing ran; any other status is listed below); payloads: $byKind; earliest: $($sorted[0].When) (UTC); sources: $(Get-Short $ips 600)"
+    # A 2xx means the page ran: HIGH. An error or a redirect (anything else but 400/403/404) is HIGH only when the
+    # payload could do harm and the reply took long enough for the server to compile it: NemesIIS carries its code in
+    # the URL, so new code needs a compile, and a reply in under $fastMs ms had none. A slow 500 stays HIGH because
+    # code can run before the error (Field Effect). A test that got no 2xx back told the sender nothing: REVIEW.
+    $fastMs  = 50
+    $errored = New-Object System.Collections.Generic.List[object]
     foreach ($h in ($sorted | Where-Object { $_.Status -notin @('404','400','403','') })) {
+        $ms = 0
+        $fast = [int]::TryParse([string]$h.Taken, [ref]$ms) -and $ms -lt $fastMs
+        if ($h.Status -notlike '2*' -and ($h.Payload -eq 'test only' -or $fast)) { $errored.Add($h); continue }
         if ($h.Payload -eq 'test only') { $testOnlyHigh++ }
         $what = switch ($h.Payload) {
             'test only'          { 'Its code only sets a header or echoes a marker: a scanner testing whether the server can be exploited. Code did run, so check what else that client sent and EDR process history for that time.' }
@@ -602,6 +613,13 @@ if ($exploitHits.Count -gt 0) {
             default              { 'Read the request to see what its code does.' }
         }
         Add-Finding HIGH 'NemesIIS: exploit request NOT rejected' "[$($h.File)] $($h.When) UTC, status $($h.Status), $($h.Taken) ms, from $($h.ClientIP). $what Request: $(Get-Short $h.Line)"
+    }
+    if ($errored.Count) {
+        $eStatus = ($errored | Group-Object Status | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+        $eKind   = ($errored | Group-Object Payload | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+        $eSlow   = @($errored | Sort-Object { $t = 0; if ([int]::TryParse([string]$_.Taken, [ref]$t)) { $t } else { 0 } } -Descending | Select-Object -First 3)
+        $eList   = ($eSlow | ForEach-Object { "$($_.When) UTC, status $($_.Status), $($_.Taken) ms, $($_.Payload)" }) -join '; '
+        Add-Finding REVIEW 'NemesIIS: exploit requests that errored or were redirected' "$($errored.Count) request(s) from $($errored[0].When) to $($errored[$errored.Count - 1].When) UTC got an error or a redirect instead of being rejected (status: $eStatus; payloads: $eKind). None got a 2xx back, so the sender saw no output, and each was either a test or came back in under $fastMs ms, too fast for the server to have compiled its code. Check EDR process history for anything w3wp.exe started around these times; if it started anything, treat this as HIGH. Slowest: $eList. Example: $(Get-Short $eSlow[0].Line)"
     }
 } else {
     Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' 'None found.'

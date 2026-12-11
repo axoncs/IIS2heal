@@ -144,7 +144,7 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Find-IISCo
 
 It checks:
 
-- **IIS and HTTPERR logs.** NemesIIS exploit requests and web-shell requests; the IIS2Bleed sequence (a 404 on an 8.3 short name such as `WEB~1.CON`, then a 206 with Win32 status 998 from the same client); and, for CVE-2026-105519, a client refused on a Forms-protected page that then gets a 200 on another spelling of it. Fields are read from each log's `#Fields` line, so custom layouts work.
+- **IIS and HTTPERR logs.** NemesIIS exploit requests and web-shell requests; the IIS2Bleed sequence (a 404 on an 8.3 short name such as `WEB~1.CON`, then a 206 with Win32 status 998 from the same client); and, for CVE-2026-105519, a client refused on a Forms-protected page that then gets a 200 on another spelling of it. An exploit request that got a 2xx back is `HIGH`. One that got an error or a redirect is `HIGH` only if its code could do harm and the reply took 50 ms or more, long enough for the server to compile it; the rest are grouped into one `REVIEW` finding. Fields are read from each log's `#Fields` line, so custom layouts work.
 - **Processes started by `w3wp.exe`**, machine-key searches and command lines naming published attacker infrastructure (needs process auditing, event 4688, or Sysmon).
 - **Exposure:** apps that use Forms authentication with access rules, and `web.config` files whose keys IIS2Bleed could have read.
 - **ASP.NET events:** compile errors from exploit payloads (1309) and ViewState verification failures (1316), which follow a key theft.
