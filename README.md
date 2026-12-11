@@ -145,4 +145,4 @@ These scripts run as administrator or SYSTEM, and the wrapper downloads the othe
 
 ---
 
-*Design by Humans, Optimized by AI*
+*Designed by Humans, Optimized by AI*
