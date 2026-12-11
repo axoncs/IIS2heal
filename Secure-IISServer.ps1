@@ -15,7 +15,13 @@
          WAITING_FOR_REBOOT.
            In a console:          asks at the very start, before anything installs, so you can answer and walk away.
            As a Datto component:  restarts only with RebootAfter = true.
-      4. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
+      4. Compromise check (optional): once all fixes are in effect, Find-IISCompromise.ps1 looks for signs that
+         any of the three flaws was used against the server. Read-only.
+           In a console:          asked at the start, with the restart question (only where IIS is installed).
+           As a Datto component:  runs only with Hunt = true.
+         A HIGH finding ends the run with COMPROMISE_SUSPECTED and no key rotation: rotating keys on a
+         compromised server doesn't help until it's cleaned up. REVIEW items are noted in the result line.
+      5. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
            In a console:          shows the report and asks before rotating.
            As a Datto component:  rotates only with Apply = true. Otherwise COMPLETE when no machineKey or
                                   password is written into web.config, KEYS_TO_REVIEW when one is (those are
@@ -32,16 +38,19 @@
     FAILED              1     an install or the rotation failed; see the step output
     WAITING_FOR_REBOOT  2     an update is installed and needs a restart nobody scheduled: restart, then run this
                               again. Non-zero on purpose, so Datto shows Failure and someone restarts the server
-    OUT_OF_SCOPE        3     not Windows Server 2016-2025
+    OUT_OF_SCOPE        3     not Windows Server 2016-2025 (on 2012 / 2012 R2 the line says no fix exists for them)
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
     KEYS_TO_REVIEW      6     all fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
                               if the server faced the internet while unpatched; change the passwords by hand
     ALREADY_RUNNING     7     another run is still going on this server; this one did nothing. Check that run's
                               result. Two runs at once would share the download folder and break each other
+    COMPROMISE_SUSPECTED 8    all fixes in effect, but the compromise check found a published indicator: isolate
+                              the server and investigate (report in C:\ProgramData\Axon\IISHunt); keys not rotated
 
     Datto RMM marks every non-zero exit as Failure. So a Failure there means "read the RESULT line", not always
     "broken": WAITING_FOR_REBOOT, KEYS_TO_REVIEW and ALREADY_RUNNING need a person, not a fix.
+    COMPROMISE_SUSPECTED means exactly what it says.
 
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
       irm a.xon.ac/iis2heal | iex          (short link; works from inside the US only)
@@ -53,13 +62,19 @@
                                     console, report only as a Datto component
       KeyMode     = Remove|Replace  passed to the rotation script (default: Remove)
       Force       = true            passed to the rotation script (rotate again, or on Server 2016/23H2)
+      Hunt        = true|false      run the compromise check once all fixes are in effect (Datto default: don't;
+                                    it reads every IIS log since 2026-12-08, so allow extra minutes on busy servers)
       ResultUDF   = 1..30           write the summary line to that Datto RMM UDF
 
     Anyone who can change the scripts in the repository can run code as SYSTEM on every server this runs on.
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.6, 2026-12-10. 1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
+    Version 1.7, 2026-12-11. 1.7: optional compromise check (Find-IISCompromise.ps1) before the key step: Hunt
+    variable, asked at the start in a console; COMPROMISE_SUSPECTED (exit 8) on a HIGH finding; "hunt" field in the
+    result line. Reads the last RESULT line a step prints. On Server 2012 / 2012 R2 the OUT_OF_SCOPE line says that
+    no fix exists and what to do instead.
+    1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
     Success; WAITING_FOR_REBOOT (exit 2, Failure in Datto) only when nobody scheduled one. Only one run at a time
     per server (ALREADY_RUNNING); that run doesn't write the UDF, so the real result isn't overwritten.
     1.5: adds CVE-2026-105519 (IIS access bypass); one out-of-band update fixes it and
@@ -81,6 +96,7 @@ $Urls = @{
     CheckBypass   = "$Base/Verify-CVE-2026-105519.ps1"
     FixBypass     = "$Base/Remediate-CVE-2026-105519.ps1"
     RotateKeys    = "$Base/Rotate-IISMachineKey.ps1"
+    Hunt          = "$Base/Find-IISCompromise.ps1"
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -97,8 +113,8 @@ function Test-Interactive {
 
 function Invoke-Step {
     # Downloads one script, runs it in its own PowerShell process with its output shown live,
-    # and returns its RESULT status and output
-    param([string]$Name, [string]$PsExe, [string]$WorkDir, [string]$Status)
+    # and returns its RESULT status and output. -Quiet shows only the script's section headings as it runs.
+    param([string]$Name, [string]$PsExe, [string]$WorkDir, [string]$Status, [switch]$Quiet)
     $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar on
     Write-Host ''
     Write-Host ('[{0:HH:mm}] {1}' -f (Get-Date), $Status)
@@ -122,14 +138,16 @@ function Invoke-Step {
     & $PsExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file | ForEach-Object {
         $l = [string]$_
         $lines.Add($l)
-        Write-Host "    $l"
+        if (-not $Quiet -or $l -match '^=== ') { Write-Host "    $l" }
     }
     $step.Code = $LASTEXITCODE
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
     $out = ($lines -join "`n").TrimEnd()
     $step.Output = $out
-    $m = [regex]::Match($out, 'RESULT:\s*([A-Z_]+)[^\r\n]*')
-    if ($m.Success) { $step.Status = $m.Groups[1].Value; $step.Line = $m.Value.Trim() }
+    # The last RESULT line is the script's own; an earlier one could be text it quoted from a log
+    $all = [regex]::Matches($out, 'RESULT:\s*([A-Z_]+)[^\r\n]*')
+    $m   = if ($all.Count) { $all[$all.Count - 1] } else { $null }
+    if ($m) { $step.Status = $m.Groups[1].Value; $step.Line = $m.Value.Trim() }
     else            { $step.Status = 'ERROR'; Write-Host '    (no RESULT line in the output)' }
     Write-Host ('[{0:HH:mm}] {1}: {2} after {3:N0} min (exit {4})' -f (Get-Date), $Name, $step.Status, ((Get-Date) - $t0).TotalMinutes, $step.Code)
     $step
@@ -167,11 +185,26 @@ if ($haveLock -and [string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Int
     if ($wantReboot) { Write-Output 'OK: will restart automatically if needed. Run this again after the restart for the key check.' }
     else             { Write-Output 'OK: no automatic restart. If one is needed, restart by hand and run this again.' }
 }
+
+# Compromise check: Hunt = true/false decides; otherwise asked in a console where IIS is installed, skipped in Datto
+$iisHere = [bool](Get-Service -Name W3SVC -ErrorAction SilentlyContinue)
+if (-not [string]::IsNullOrWhiteSpace($env:Hunt)) {
+    $runHunt = Test-Truthy $env:Hunt
+} elseif ($haveLock -and $iisHere -and (Test-Interactive)) {
+    $answer  = Read-Host "Once all fixes are in effect, check $env:COMPUTERNAME for signs these flaws were used (read-only, a few minutes)? [Y/n]"
+    $runHunt = $answer -notmatch '^\s*(n|no)\s*$'
+    if ($runHunt) { Write-Output 'OK: will check for signs of compromise once all fixes are in effect.' }
+    else          { Write-Output 'OK: no compromise check.' }
+} else {
+    $runHunt = $false
+}
 Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
 
-$state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Bypass = '-'; Keys = '-' }
+$state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Bypass = '-'; Hunt = 'not run'; Keys = '-' }
+if (-not $iisHere -and -not $runHunt) { $state.Hunt = 'not run (no IIS)' }
 $final  = $null
 $detail = ''
+$huntNote = ''
 $needReboot = $false
 
 try {
@@ -184,7 +217,18 @@ try {
 
         # ---- 1. NemesIIS ----
         $s = Invoke-Step 'CheckNemesIIS' $psExe $work 'Checking the NemesIIS fix (.NET update)...'; $state.NemesIIS = $s.Status
-        if ($s.Status -eq 'OUT_OF_SCOPE') { $final = 'OUT_OF_SCOPE'; $detail = 'not Windows Server 2016-2025'; break }
+        if ($s.Status -eq 'OUT_OF_SCOPE') {
+            $final  = 'OUT_OF_SCOPE'
+            $detail = 'not Windows Server 2016-2025'
+            # Server 2012 / 2012 R2: nothing to install, so say so rather than suggest the server isn't affected
+            $cvKey = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+            $osBld = [int]$cvKey.CurrentBuildNumber
+            if (($osBld -eq 9200 -or $osBld -eq 9600) -and [string]$cvKey.InstallationType -like 'Server*') {
+                $state.NemesIIS = 'NO FIX'; $state.IIS2Bleed = 'not listed'; $state.Bypass = 'NO FIX'; $state.Keys = 'not checked'
+                $detail = "Windows Server 2012$(if ($osBld -eq 9600) { ' R2' }) is out of support since its Extended Security Updates ended on 2026-10-13; Microsoft released no fix for it, and the NemesIIS researchers report it is vulnerable. If IIS with ASP.NET runs here, keep it off the internet, remove ASP.NET if nothing uses it, and upgrade or retire the server"
+            }
+            break
+        }
         if ($s.Status -eq 'REVIEW')       { $final = 'NEEDS_REVIEW'; $detail = 'NemesIIS check says REVIEW'; break }
         if ($s.Status -eq 'ERROR')        { $final = 'ERROR'; $detail = 'NemesIIS check could not run'; break }
         if ($s.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
@@ -264,7 +308,41 @@ try {
             break
         }
 
-        # ---- 4. Machine keys ----
+        # ---- 4. Compromise check ----
+        if ($runHunt) {
+            $h = Invoke-Step 'Hunt' $psExe $work 'Checking for signs of compromise (read-only; reads every IIS log since 2026-12-08, so it can take a while)...' -Quiet
+            $highN  = [int]([regex]::Match($h.Line, 'high:\s*(\d+)').Groups[1].Value)
+            $revN   = [int]([regex]::Match($h.Line, 'review:\s*(\d+)').Groups[1].Value)
+            $report = [regex]::Match($h.Output, '(?m)^Report:\s*(.+)$').Groups[1].Value.Trim()
+            # Show what needs a person; the report file has everything
+            $section = ''; $shown = @{ HIGH = 0; REVIEW = 0 }
+            foreach ($l in ($h.Output -split "`n")) {
+                if ($l -match '^---- (HIGH|REVIEW|INFO) ----') { $section = $Matches[1]; continue }
+                if ($shown.ContainsKey($section) -and $l.StartsWith('[')) {
+                    $shown[$section]++
+                    if ($shown[$section] -le 15) { Write-Host ("    {0,-6} {1}" -f $section, $l.Substring(0, [Math]::Min(300, $l.Length))) }
+                }
+            }
+            foreach ($sec in 'HIGH', 'REVIEW') { if ($shown[$sec] -gt 15) { Write-Host "    ... $($shown[$sec] - 15) more $sec finding(s) in the report" } }
+            if ($report) { Write-Host "    Full report: $report" }
+
+            if ($h.Status -eq 'HIGH') {
+                $state.Hunt = "HIGH ($highN)"; $state.Keys = 'not checked'
+                $final  = 'COMPROMISE_SUSPECTED'
+                $detail = "all fixes in effect, but the compromise check found $highN published indicator(s): isolate this server and investigate; rotate keys and credentials only after it's cleaned up or rebuilt. Report: $report"
+                break
+            } elseif ($h.Status -eq 'REVIEW') {
+                $state.Hunt = "REVIEW ($revN)"
+                $huntNote   = "; compromise check: $revN item(s) to review in $report"
+            } elseif ($h.Status -eq 'CLEAN') {
+                $state.Hunt = 'CLEAN'
+            } else {
+                $state.Hunt = "check $($h.Status)"
+                $huntNote   = '; the compromise check could not run (see its output above)'
+            }
+        }
+
+        # ---- 5. Machine keys ----
         if (-not $bleedApplies -and -not (Test-Truthy $env:Force)) {
             $state.Keys = 'not needed'; $final = 'COMPLETE'
             $detail = "all fixes in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
@@ -326,9 +404,10 @@ try {
     }
 }
 
+if ($huntNote -and $final -ne 'COMPROMISE_SUSPECTED') { $detail += $huntNote }
 $exitCodes = @{ COMPLETE = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4
-                NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7 }
-$line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | keys: {5} | {6}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Keys, $detail
+                NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7; COMPROMISE_SUSPECTED = 8 }
+$line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | hunt: {5} | keys: {6} | {7}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Hunt, $state.Keys, $detail
 Write-Output ''
 Write-Output $line
 

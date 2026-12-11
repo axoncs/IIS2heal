@@ -20,10 +20,11 @@ irm a.xon.ac/iis2heal | iex
 irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
 ```
 
-It asks two questions, so you don't need to set any variables:
+It asks up to three questions, so you don't need to set any variables:
 
-1. **At the start:** whether to restart the server automatically if an update needs it. Users who are signed in get a 5-minute warning. Answer, then walk away while it installs.
-2. **At the end:** once all fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
+1. **At the start:** whether to restart the server automatically if an update needs it. Users who are signed in get a 5-minute warning.
+2. **At the start, where IIS is installed:** whether to check the server for signs of compromise once all fixes are in effect (`[Y/n]`; read-only). Answer both, then walk away while it installs.
+3. **At the end:** once all fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
 
 Each step prints a timestamped status line, and its output shows as it runs. Installing a cumulative update can take 30 to 60 minutes.
 
@@ -41,6 +42,7 @@ The wrapper downloads the other scripts from this repository each time it runs. 
 | [`Verify-CVE-2026-105519.ps1`](Verify-CVE-2026-105519.ps1) | `a.xon.ac/check2026105519` | CVE-2026-105519 check: compares the OS build with the fixed build. Also lists the `web.config` files that turn on Forms authentication or set access rules (paths only). | No |
 | [`Remediate-CVE-2026-105519.ps1`](Remediate-CVE-2026-105519.ps1) | `a.xon.ac/fix2026105519` | CVE-2026-105519 fix: downloads the December 10 out-of-band cumulative update from the Microsoft Update Catalog, checks its SHA-1 and installs it (on Server 2016, the December servicing stack first if it's missing) | Yes |
 | [`Rotate-IISMachineKey.ps1`](Rotate-IISMachineKey.ps1) | `a.xon.ac/iiskeyrotate` | Reports machine keys and connection-string passwords. Rotates the keys only after you confirm. | Only if you confirm |
+| [`Find-IISCompromise.ps1`](Find-IISCompromise.ps1) | `a.xon.ac/iishunt` | Looks for signs that any of the three flaws was used against the server. The wrapper runs it if you say yes (or `Hunt` = `true`); see [Checking for compromise](#checking-for-compromise). | No |
 
 To run one script on its own, swap in its file name:
 
@@ -57,12 +59,13 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE
 | 2022 | KB5137284 (.NET 4.8.1) or KB5137287 (.NET 4.8) | 20348.6016, KB5133464 | 20348.6019, KB5143584 |
 | 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633, KB5143439 or KB5143588) | 26100.34034, KB5143580 (hotpatch: KB5143588) |
 | 23H2 | Not covered (no December update) | Not affected | No update (out of support) |
+| 2012 / 2012 R2 | No update (out of support since October 13, 2026; the NemesIIS researchers report it is vulnerable) | Not listed | No update (out of support) |
 
 A later cumulative update also passes, because it carries the fix. The IIS2Bleed check and fix also accept the December 10 out-of-band update by KB, so a server with that update waiting for a reboot reports "reboot pending" instead of getting the older December 8 update installed on top. On hotpatched Server 2025, hotpatch builds (26100.33917 to 33922) are numbered below the regular December update and a later hotpatch can replace an earlier one in the installed-updates list, so those hosts are judged by which hotpatch is listed, not by build number. Because Windows cumulative updates include every earlier fix, a server that passes the CVE-2026-105519 check also has the earlier IIS and HTTP.sys fixes, such as CVE-2026-119961 (IIS, November 2026) and CVE-2026-47291 (HTTP.sys, June 2026).
 
 ## Results
 
-The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | NemesIIS: PATCHED | IIS2Bleed: PATCHED | CVE-2026-105519: PATCHED | keys: not rotated | ...`
+The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | NemesIIS: PATCHED | IIS2Bleed: PATCHED | CVE-2026-105519: PATCHED | hunt: CLEAN | keys: not rotated | ...`
 
 | Result | Exit code | Next step |
 |---|---|---|
@@ -70,11 +73,12 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | `RESTART_SCHEDULED` | 0 | An update is installed and the restart is scheduled (`RebootAfter` was `true`). Run it again after the restart. |
 | `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
 | `WAITING_FOR_REBOOT` | 2 | An update is installed and needs a restart that nobody scheduled. Restart, then run it again. |
-| `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. |
+| `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. On Server 2012 / 2012 R2 the line says that no fix exists: keep IIS off the internet, remove ASP.NET if nothing uses it, and upgrade or retire the server. |
 | `ERROR` | 4 | A script couldn't be downloaded or run. |
 | `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
 | `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
 | `ALREADY_RUNNING` | 7 | Another run is still going on the same server, so this one did nothing. Check that run's result. |
+| `COMPROMISE_SUSPECTED` | 8 | All fixes are in effect, but the compromise check found a published indicator. The keys aren't rotated. Isolate the server and investigate (see [What this doesn't do](#what-this-doesnt-do)). |
 
 Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
 
@@ -90,6 +94,7 @@ To build it yourself instead, create a PowerShell component, paste in the conten
 | `Apply` | `true` / `false` | Report only. `true` rotates the keys without asking. |
 | `KeyMode` | `Remove` / `Replace` | `Remove` |
 | `Force` | `true` | Rotate again, or rotate on Server 2016/23H2 |
+| `Hunt` | `true` / `false` | Don't run it. `true` runs the compromise check once all fixes are in effect. It reads every IIS log since December 8, so it adds a few minutes, more on busy servers. |
 | `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
 
 The `.cpt` holds its own copy of the wrapper, so it's exported again whenever `Secure-IISServer.ps1` changes. If you imported an older copy, import the new one or paste the new script into your component.
@@ -98,6 +103,7 @@ The `.cpt` holds its own copy of the wrapper, so it's exported again whenever `S
 
 - `WAITING_FOR_REBOOT` shows as Failure on purpose: the update is installed, and someone needs to restart the server. Run the job with `RebootAfter` = `true` and you get `RESTART_SCHEDULED` instead, which shows as Success.
 - `KEYS_TO_REVIEW` and `ALREADY_RUNNING` also need a person, not a fix.
+- `COMPROMISE_SUSPECTED` needs a person urgently.
 
 With `ResultUDF` set, the UDF starts with the result word, so a device filter on that UDF (for example, starts with `WAITING_FOR_REBOOT`) lists the servers still waiting for a restart.
 
@@ -124,9 +130,33 @@ Side effects: everyone signed in to the sites is signed out, and data an app enc
 
 It never prints key values. It doesn't change connection-string passwords, which you need to change in the database and in `web.config` together. It refuses to run on SharePoint, which has its own procedure. Web farms need the same key on every server, so set those keys by hand.
 
+## Checking for compromise
+
+`Find-IISCompromise.ps1` looks for signs that NemesIIS, IIS2Bleed or CVE-2026-105519 was used against the server, and for what attackers did afterwards. It changes nothing. Run it on every IIS server that faced the internet before it was patched. The wrapper offers to run it once all fixes are in effect, or you can run it on its own:
+
+```powershell
+# Short link (works from inside the US only)
+irm a.xon.ac/iishunt | iex
+
+# Full address (works from anywhere)
+irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
+```
+
+It checks:
+
+- **IIS and HTTPERR logs.** NemesIIS exploit requests and web-shell requests; the IIS2Bleed sequence (a 404 on an 8.3 short name such as `WEB~1.CON`, then a 206 with Win32 status 998 from the same client); and, for CVE-2026-105519, a client refused on a Forms-protected page that then gets a 200 on another spelling of it. Fields are read from each log's `#Fields` line, so custom layouts work.
+- **Processes started by `w3wp.exe`**, machine-key searches and command lines naming published attacker infrastructure (needs process auditing, event 4688, or Sysmon).
+- **Exposure:** apps that use Forms authentication with access rules, and `web.config` files whose keys IIS2Bleed could have read.
+- **ASP.NET events:** compile errors from exploit payloads (1309) and ViewState verification failures (1316), which follow a key theft.
+- **Files, persistence and Defender:** known dropped files and output markers, web shells and new files in web roots, SHA-256 matches, scheduled tasks, Run keys, IIS native modules, new services and accounts, Defender exclusions and detections, and live connections.
+
+Findings are `HIGH` (a published indicator: treat the server as compromised), `REVIEW` (needs a person) or `INFO`. It ends with `RESULT: HIGH`, `RESULT: REVIEW` or `RESULT: CLEAN`, and saves the full report as text and CSV in `C:\ProgramData\Axon\IISHunt`. Under the wrapper, a `HIGH` finding ends the run with `COMPROMISE_SUSPECTED` and `REVIEW` items are noted in the result line. On its own from Datto RMM, paste it into a PowerShell component: it exits with 1 when there's a `HIGH` finding, so the job shows as Failure, and `ResultUDF` writes the result to a UDF. `SinceDate` (default `2026-12-08`) sets how far back it looks, and `KnownRemoteAccess` (for example your ScreenConnect instance name) stops your own remote-access tool being flagged when it was installed after that date.
+
+No indicators have been published for CVE-2026-105519 and no attacks using IIS2Bleed have been reported, so the log checks for those two follow the attack as the researchers describe it. Treat their findings as leads to check.
+
 ## What this doesn't do
 
-Patching closes the hole. It doesn't remove an attacker who already got in. If your EDR saw commands run through IIS on a server, treat that server as compromised: keep it isolated, restore it from a known-good backup or rebuild it, patch it before it goes back on the network, then rotate keys and credentials. Follow your EDR vendor's guidance before you release it.
+Patching closes the hole. It doesn't remove an attacker who already got in. If your EDR saw commands run through IIS on a server, or `Find-IISCompromise.ps1` reports a `HIGH` finding, treat that server as compromised: keep it isolated, restore it from a known-good backup or rebuild it, patch it before it goes back on the network, then rotate keys and credentials. Follow your EDR vendor's guidance before you release it.
 
 ## Requirements
 

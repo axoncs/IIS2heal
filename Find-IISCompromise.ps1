@@ -52,9 +52,13 @@
 
 .NOTES
     Author: Axon Consulting Services
-    Version 2.2, 2026-12-11. 2.2: prints its version in the output and report. A changed web-root file under
+    Version 2.3, 2026-12-11. 2.3: test-only verdict wording (below); Server 2012 / 2012 R2 report that no fix exists
+    and which checks can't run there; process events without a parent process are counted, not silently skipped.
+    2.2: prints its version in the output and report. A changed web-root file under
     Windows counts as written by Windows Update when it is owned by TrustedInstaller, is a Microsoft-signed DLL,
     or was written in the same second as one of those (RD Web Access files are not always owned by TrustedInstaller).
+    2.3: when every HIGH finding is an exploit request whose code only tested the server (set a header or echoed a
+    marker), the verdict says to check EDR before isolating; it stays HIGH with exit code 1.
     2.1: fewer false positives (from a first run on a Server 2016 RD Web server): files
     Windows Update wrote (owned by TrustedInstaller) and Microsoft-signed IIS modules aren't flagged for having
     changed; each file is listed once; VB compile errors are matched case-sensitively (hex event IDs matched
@@ -90,7 +94,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion         = '2.2'
+$ScriptVersion         = '2.3'
 
 $SinceText = if ($env:SinceDate) { $env:SinceDate } else { '2026-12-08' }
 $Since     = [datetime]::ParseExact($SinceText, 'yyyy-MM-dd', $null)
@@ -255,6 +259,7 @@ $bypassHot = @('KB5143588')
 $netKBs    = @{ 14393 = @('KB5137295'); 17763 = @('KB5137289', 'KB5137290'); 20348 = @('KB5137284', 'KB5137287'); 26100 = @('KB5137282') }
 
 $state = @{}
+$is2012 = ($build -eq 9200 -or $build -eq 9600) -and [string]$cv.InstallationType -like 'Server*'   # Windows 8 / 8.1 share these builds
 # NemesIIS (.NET). On Server 2016 the OS cumulative update carries the .NET 3.5 / 4.6.2-4.7.2 part.
 if ($netKBs.ContainsKey($build)) {
     $listed = @($netKBs[$build] | Where-Object { Test-KBListed $_ })
@@ -267,18 +272,24 @@ if ($netKBs.ContainsKey($build)) {
     } else {
         $state.NemesIIS = if ($listed.Count) { "fix present ($($listed -join ', '))" } else { 'NOT PATCHED (no December .NET update listed)' }
     }
-} else { $state.NemesIIS = 'unknown for this Windows version' }
+} elseif ($is2012) { $state.NemesIIS = 'NO FIX (out of support; the researchers report it is vulnerable)' }
+else { $state.NemesIIS = 'unknown for this Windows version' }
 # IIS2Bleed
 if ($build -eq 14393) { $state.IIS2Bleed = 'not affected (Server 2016)' }
 elseif ($bleedFix.ContainsKey($build)) {
     $hp = @($bleedHot | Where-Object { $build -eq 26100 -and (Test-KBListed $_) })
     $state.IIS2Bleed = if ($ubr -ge $bleedFix[$build]) { "patched ($build.$ubr)" } elseif ($hp.Count) { "patched (hotpatch $($hp[-1]))" } else { "NOT PATCHED ($build.$ubr, needs $build.$($bleedFix[$build]))" }
-} else { $state.IIS2Bleed = 'unknown for this Windows version' }
+} elseif ($is2012) { $state.IIS2Bleed = 'not listed by Microsoft' }
+else { $state.IIS2Bleed = 'unknown for this Windows version' }
 # CVE-2026-105519
 if ($bypassFix.ContainsKey($build)) {
     $hp = @($bypassHot | Where-Object { $build -eq 26100 -and (Test-KBListed $_) })
     $state.Bypass = if ($ubr -ge $bypassFix[$build]) { "patched ($build.$ubr)" } elseif ($hp.Count) { "patched (hotpatch $($hp[-1]))" } else { "NOT PATCHED ($build.$ubr, needs $build.$($bypassFix[$build]))" }
-} else { $state.Bypass = 'unknown for this Windows version' }
+} elseif ($is2012) { $state.Bypass = 'NO FIX (out of support)' }
+else { $state.Bypass = 'unknown for this Windows version' }
+if ($is2012) {
+    Add-Finding REVIEW 'Unsupported Windows' "Windows Server 2012$(if ($build -eq 9600) { ' R2' }) is out of support since its Extended Security Updates ended on 2026-10-13; Microsoft released no fix for it, and the NemesIIS researchers report it is vulnerable. Keep IIS off the internet, remove ASP.NET if nothing uses it, and upgrade or retire the server. Some checks here need PowerShell 5.1 (WMF 5.1; this is $($PSVersionTable.PSVersion)), and its process events don't record the parent process, so use EDR to look for w3wp.exe children."
+}
 
 Add-Finding INFO 'Patch: NemesIIS (CVE-2026-142748)' $state.NemesIIS
 Add-Finding INFO 'Patch: IIS2Bleed (CVE-2026-145705)' $state.IIS2Bleed
@@ -444,6 +455,7 @@ $logFiles = @(foreach ($d in $logDirs) {
     if (Test-Path $d) { Get-ChildItem $d -Recurse -File -Filter *.log | Where-Object { $_.LastWriteTime -ge $Since } }
 })
 $exploitHits  = New-Object System.Collections.Generic.List[object]
+$testOnlyHigh = 0   # HIGH exploit findings whose code only tested the server
 $followHits   = New-Object System.Collections.Generic.List[object]
 $longPaths    = New-Object System.Collections.Generic.List[object]
 $oddOk        = New-Object System.Collections.Generic.List[object]
@@ -580,6 +592,7 @@ if ($exploitHits.Count -gt 0) {
     Add-Finding INFO 'NemesIIS: exploit attempts in IIS logs' "$($exploitHits.Count) request(s); status: $byStatus (400 = rejected, as on a patched server; 404 = the page it aimed at wasn't there, so nothing ran); payloads: $byKind; earliest: $($sorted[0].When) (UTC); sources: $(Get-Short $ips 600)"
     # A 200 taking a few seconds suggests the code ran; a 500 doesn't rule out an earlier success (Field Effect)
     foreach ($h in ($sorted | Where-Object { $_.Status -notin @('404','400','403','') })) {
+        if ($h.Payload -eq 'test only') { $testOnlyHigh++ }
         $what = switch ($h.Payload) {
             'test only'          { 'Its code only sets a header or echoes a marker: a scanner testing whether the server can be exploited. Code did run, so check what else that client sent and EDR process history for that time.' }
             'reads back command output' { 'It reads back the output of commands run earlier: look for earlier requests that ran commands, and EDR process history.' }
@@ -722,13 +735,14 @@ if (-not $IsAdmin) {
 } elseif (-not $any4688) {
     Add-Finding REVIEW 'Process auditing' 'No 4688 events in the Security log, so process creation auditing is off. Use Huntress/Blackpoint/EDR process history for w3wp.exe children instead.'
 } else {
-    $n4688 = 0
+    $n4688 = 0; $noParent = 0
     foreach ($e in (Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since })) {
-        if ($e.Properties.Count -lt 14) { continue }
+        if ($e.Properties.Count -lt 14) { $noParent++; continue }   # before Server 2016, 4688 has no parent process
         $n4688++
         Test-ChildProcess ([string]$e.TimeCreated) ([string]$e.Properties[5].Value) ([string]$e.Properties[13].Value) ([string]$e.Properties[8].Value) '4688'
     }
     Add-Finding INFO 'Process creation events (4688)' "$n4688 since cutoff checked."
+    if ($noParent) { Add-Finding REVIEW 'Process auditing' "$noParent process creation event(s) don't record the parent process (Windows before Server 2016), so w3wp.exe children can't be found here. Use Huntress/Blackpoint/EDR process history." }
     $oldest = Get-WinEvent -LogName Security -MaxEvents 1 -Oldest
     if ($oldest -and $oldest.TimeCreated -gt $Since) {
         Add-Finding REVIEW 'Security log retention' "Oldest Security event is $($oldest.TimeCreated); the log does not reach back to the cutoff."
@@ -1076,7 +1090,11 @@ foreach ($r in (Get-DnsClientCache)) {
 $high   = @($Findings | Where-Object Severity -eq 'HIGH')
 $review = @($Findings | Where-Object Severity -eq 'REVIEW')
 # The RESULT line starts with one word (HIGH, REVIEW or CLEAN) so Secure-IISServer.ps1 and Datto filters can read it
-if ($high.Count) {
+if ($high.Count -and $high.Count -eq $testOnlyHigh) {
+    # Code ran, but only a scanner's test; what decides isolation is whether anything else ran at that time
+    $final   = 'HIGH'
+    $verdict = "$($high.Count) exploit request(s) got through, but their code only tested the server (set a header or echoed a marker), $($review.Count) to review - check EDR process history for that time before deciding to isolate"
+} elseif ($high.Count) {
     $final   = 'HIGH'
     $verdict = "$($high.Count) indicator(s) of compromise, $($review.Count) to review - treat as compromised: isolate and investigate"
 } elseif ($review.Count) {
